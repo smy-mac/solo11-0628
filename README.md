@@ -12,7 +12,7 @@ cat pipe.ssd | python3 -B -m sorted_set_delta_wire verify --base base.bin -
 cat pipe.ssd | python3 -B -m sorted_set_delta_wire apply --base base.bin - --output received.bin
 ```
 
-三个入口成功时输出一行 JSON，包含基础与目标的键数、SHA-256、组数、指令总数和各操作的指令数。失败以非零状态退出，诊断写到 stderr。读取期间请保持源文件稳定。基础清单在会话开始时逐块校验并复制到私有快照，后续归并只访问快照。
+三个入口成功时输出一行 JSON，包含基础与目标的键数、SHA-256、组数、指令总数和各操作的指令数。失败以非零状态退出，诊断写到 stderr。读取期间请保持源文件稳定。基础清单在会话开始时逐块校验并复制到私有快照，后续归并与验收只访问快照。编码归并顺序读取快照；验收和应用按键位置稀疏读取快照，连续区间只核对两端键——快照键严格递增，两端匹配即整段匹配，因此成段迁移场景不再整份重读基础。
 
 ## Python 接口
 

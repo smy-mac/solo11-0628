@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 import hashlib
 import math
+import os
 import struct
 import tempfile
 import time
@@ -163,12 +164,18 @@ class Snapshot:
             manifest = Manifest(source, op, 'base', self.file)
             for _ in manifest.keys:
                 pass
+            try:
+                self.file.flush()
+            except OSError as exc:
+                raise WireError('io', 'base') from exc
             self.count = manifest.count
             self.digest = manifest.sha.digest()
         except BaseException:
             self.file.close()
             op.disk = start
             raise
+        self._window_start = 0
+        self._window = b''
 
     def close(self):
         if not self.file.closed:
@@ -181,6 +188,42 @@ class Snapshot:
         except OSError as exc:
             raise WireError('io', 'base', 0) from exc
         return Manifest(self.file, self.op, 'base').keys
+
+    def prefetch(self, index, length):
+        """Hint: cache keys [index, index + length) for upcoming key_at calls.
+
+        Only serves spans bounded by the caller's block size; larger spans are
+        left to per-key reads so segment migrations stay sparse.
+        """
+        ceiling = min(512, max(1, self.op.limits.block // KEY.size))
+        if not 0 < length <= ceiling:
+            return
+        length = min(length, self.count - index)
+        if length <= 0:
+            return
+        try:
+            data = os.pread(self.file.fileno(), length * KEY.size, index * KEY.size)
+        except OSError as exc:
+            raise WireError('io', 'base', index * KEY.size) from exc
+        if len(data) != length * KEY.size:
+            raise WireError('io', 'base', index * KEY.size)
+        self._window_start = index
+        self._window = data
+
+    def key_at(self, index):
+        """Single base key by zero-based position, without streaming the snapshot."""
+        offset = index - self._window_start
+        if 0 <= offset < len(self._window) // KEY.size:
+            return KEY.unpack_from(self._window, offset * KEY.size)[0]
+        try:
+            data = os.pread(self.file.fileno(), KEY.size, index * KEY.size)
+        except OSError as exc:
+            raise WireError('io', 'base', index * KEY.size) from exc
+        if len(data) != KEY.size:
+            raise WireError('io', 'base', index * KEY.size)
+        self._window_start = index
+        self._window = data
+        return KEY.unpack(data)[0]
 
 
 def uint(value):
@@ -466,8 +509,6 @@ class ApplySession:
                                       (digest != base.digest, 'base', 10)):
             if bad:
                 raise WireError(category, 'delta', offset)
-        cursor = base.cursor()
-        current = next(cursor, None)
         while True:
             origin = self._position
             tag = yield from take(1)
@@ -515,26 +556,29 @@ class ApplySession:
                 last_end, last_code = end, code
             if index != size:
                 raise WireError('structure', 'delta', body_origin + index)
+            base.prefetch(consumed, sum(length for code, _, _, length, _ in decoded if code != 2) + 1)
             for code, start, end, length, position in decoded:
                 op.tick('delta', position)
                 if code != 1:
                     if count + length > limits.target_keys or 8 * (count + length) > limits.target_bytes:
                         raise WireError('budget', 'delta', position)
                 if code == 2:
-                    if current is not None and end >= current:
+                    if consumed < base.count and end >= base.key_at(consumed):
                         raise WireError('conflict', 'delta', position)
-                elif length > base.count - consumed or current != start:
+                elif length > base.count - consumed:
                     raise WireError('conflict', 'delta', position)
+                else:
+                    # Strictly increasing snapshot keys: matching both endpoints of a
+                    # consecutive interval proves every key in between matches exactly.
+                    first = base.key_at(consumed)
+                    if first != start or (length > 1 and base.key_at(consumed + length - 1) != end):
+                        raise WireError('conflict', 'delta', position)
                 if code != 1 and self._output is not None:
                     op.reserve(length * 8, 'output', count * 8)
-                for key in range(start, end + 1):
-                    if key % 256 == 0:
-                        op.tick('delta', position)
-                    if code != 2:
-                        if current != key:
-                            raise WireError('conflict', 'delta', position)
-                        current = next(cursor, None)
-                    if code != 1:
+                if code != 1:
+                    for key in range(start, end + 1):
+                        if key % 256 == 0:
+                            op.tick('delta', position)
                         if len(output_block) + 8 > limits.block:
                             flush()
                         output_block.extend(KEY.pack(key))
@@ -549,7 +593,7 @@ class ApplySession:
         _, declared_groups, declared_instructions, declared_count, digest = TAIL.unpack(tag + fields)
         flush()
         for bad, category, offset in (
-            (checksum != wire.digest(), 'sha', 45), (current is not None, 'conflict', 0),
+            (checksum != wire.digest(), 'sha', 45), (consumed != base.count, 'conflict', 0),
             (declared_groups != groups, 'count', 1), (declared_instructions != instructions, 'count', 5),
             (declared_count != count, 'count', 9), (digest != target.digest(), 'sha', 13),
         ):
