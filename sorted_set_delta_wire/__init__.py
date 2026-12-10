@@ -317,6 +317,16 @@ class ApplySession:
         session._start(base, op, output, False)
         return session
 
+    @classmethod
+    def attach(cls, base, op):
+        """Verify-only session over a caller-owned base.
+
+        The base only needs count, digest, cursor() and close(); no private
+        snapshot or output staging file is created, so folding can validate a
+        frame against a streamed intermediate manifest without materializing it.
+        """
+        return cls._shared(base, op)
+
     def _enter(self):
         if self._busy:
             raise WireError('reentrant', 'session')

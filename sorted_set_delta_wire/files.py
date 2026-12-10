@@ -10,6 +10,7 @@ import sys
 import time
 
 from . import Limits, Operation, Snapshot, WireError, _apply, _encode, chunks, write_all
+from .fold import fold as _fold
 
 
 def _identity(info):
@@ -179,3 +180,33 @@ def run_file(mode, base, source, output=None, *, limits=Limits()):
             return _file_operation(mode, base_file, input_file, output, limits)
         except OSError as exc:
             raise WireError('io', 'output' if output is not None else 'base') from exc
+
+
+def run_fold(base, delta1, delta2, output, *, limits=Limits(), staging_bytes=None):
+    """Atomic publication of the two-hop fold product for ``output``.
+
+    The three inputs are stable ordinary files; fold opens its own private
+    read descriptors for the lazy intermediate streams, so here they are only
+    validated and used for identity/symlink checks.
+    """
+    if staging_bytes is None:
+        staging_bytes = limits.disk
+    with ExitStack() as stack:
+        base_file = _input(stack, base, 'base', allow_stdin=False)
+        first_file = _input(stack, delta1, 'delta1', allow_stdin=False)
+        second_file = _input(stack, delta2, 'delta2', allow_stdin=False)
+        identities = {_identity(os.fstat(base_file.fileno())),
+                      _identity(os.fstat(first_file.fileno())),
+                      _identity(os.fstat(second_file.fileno()))}
+        path = Path(output)
+        try:
+            pending, file = stack.enter_context(_staging(path, identities))
+            result, peak = _fold(os.fspath(base), os.fspath(delta1), os.fspath(delta2),
+                                 file.write, file, limits=limits,
+                                 staging_bytes=staging_bytes)
+        except OSError as exc:
+            raise WireError('io', 'output') from exc
+        result = dict(result)
+        result['staging_peak_bytes'] = peak
+        _publish(path, pending, file, identities, Operation(limits))
+        return result

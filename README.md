@@ -12,7 +12,13 @@ cat pipe.ssd | python3 -B -m sorted_set_delta_wire verify --base base.bin -
 cat pipe.ssd | python3 -B -m sorted_set_delta_wire apply --base base.bin - --output received.bin
 ```
 
-三个入口成功时输出一行 JSON，包含基础与目标的键数、SHA-256、组数、指令总数和各操作的指令数。失败以非零状态退出，诊断写到 stderr。读取期间请保持源文件稳定。基础清单在会话开始时逐块校验并复制到私有快照，后续归并只访问快照。
+离线接收站错过一版清单时，可以把两份相邻差量折叠成一帧。发布方保留基础清单 A、A→B 与 B→C 两份 SSD1 差量（B、C 完整清单不必保留），`fold` 流式校验两跳并产出规范的 A→C 差量；产物与直接对 A、C 编码逐字节一致，接收站仍用原来的 `apply` 从 A 一次恢复 C。
+
+```sh
+python3 -B -m sorted_set_delta_wire fold --base a.bin --delta1 ab.ssd --delta2 bc.ssd --output ac.ssd --staging-bytes 131072
+```
+
+三个入口成功时输出一行 JSON，包含基础与目标的键数、SHA-256、组数、指令总数和各操作的指令数。失败以非零状态退出，诊断写到 stderr。读取期间请保持源文件稳定。基础清单在会话开始时逐块校验并复制到私有快照，后续归并只访问快照。`fold` 的 JSON 另含 `staging_peak_bytes`，即本次运行私有暂存的逻辑长度峰值。
 
 ## Python 接口
 
@@ -54,11 +60,20 @@ with open('base.bin', 'rb') as base, open('next.bin', 'rb') as target:
 
 编码发布前用同一基础快照正式验证差量，并与输入目标计数及摘要比较。应用发布前读回已验证的暂存目标并再次比较长度和摘要。两条路径都先同步暂存文件，再原子替换目标，最后同步目标父目录。替换前被强杀时，重试会从输入重新编解码，旧输出仍可读取。`commit-uncertain` 表示替换后的目录同步失败。可用 `verify` 核对已见差量，或用 `apply` 重建到另一文件并逐字节比较已见目标，再重试发布。进程强杀测试覆盖替换前中断与旧文件完整性，依赖本地文件系统的锁、同步和原子重命名语义。
 
+## 两跳折叠
+
+`fold` 接受三个在操作期间保持稳定的普通文件（A 清单、A→B 帧、B→C 帧）和一个输出位置，可选 `--staging-bytes` 设定本次折叠的私有暂存字节上限。两份输入差量分别在各自的基础上走现有 SSD1 的结构、成员变更、限额、校验和与精确 EOF 检查：第一跳对 A，第二跳对由第一跳惰性产出的 B。第二跳若绑定了另一份同键数的中间清单，会在其帧头基础计数/摘要处被拒绝。诊断角色为 `delta1`、`delta2`，并在适用时保留帧内从零开始的字节偏移；截断、尾随字节、CRC 以及校验字段正确但无法应用的指令都能看出是哪一跳被拒绝。即使某个中间改动在最终结果中消失，包含它的帧仍须完整通过验收。
+
+中间清单 B、C 以及最终清单都不会整份驻留内存，也不会整份落盘：每一跳是按需推进的惰性键流，各自打开私有只读描述符，因此基础游标与两跳流可以并发推进而不共享寻址位置。规范输出由原有流式编码器生成，天然与直接编码 A、C 逐字节一致，发布前再用原有 `apply` 独立回读核对。单次数据读写请求不超过 64 KiB，各帧与清单继续遵守 `Limits` 的全部资源限额。
+
+私有暂存按运行全程同时存在的私有数据文件逻辑长度之和取峰值，计入未发布产物（打开且已取消链接的暂存文件）和校验暂存，排除原有输入与已发布产物；折叠唯一的私有数据文件就是未发布产物。超出 `--staging-bytes` 以 `staging-budget output @偏移` 明确失败并保留旧产物。发布复用同一套加锁、`pending` 暂存、fsync 与原子 `os.replace` 流程：替换前中断保留旧产物，用完好的原输入重试即可成功。
+
 ## 离线验收
 
 ```sh
 python3 -B -m unittest discover -s tests
 python3 -B tools/verify_baseline.py --report-dir /tmp/ssd1-report
+python3 -B tools/verify_fold.py --report-dir /tmp/ssd1-fold-report
 ```
 
 报告末行保留完整测试 stdout/stderr 和实际测量。两名直接派生工作进程从同一屏障开始，每轮独立完成 12 对生产编码、应用和发布，先预热一次再测三次。计时在输入生成后开始，在最后一个工作进程完成发布时结束。峰值 RSS 来自六个实测工作 PID 的 `wait4`，取最大单值，Linux 直接使用 KiB，Darwin 将字节换算为 KiB。报告仅描述实际执行环境。
